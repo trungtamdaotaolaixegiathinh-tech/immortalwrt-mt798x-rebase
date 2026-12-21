@@ -22,7 +22,6 @@
 	};
 
 	chosen {
-		rootdisk = <&ubi_fit_volume>;
 		stdout-path = "serial0:115200n8";
 	};
 
@@ -157,6 +156,7 @@
 		compatible = "spi-nand";
 		reg = <0>;
 
+		viettel,hyc-ram-test;
 		spi-max-frequency = <52000000>;
 		spi-tx-bus-width = <4>;
 		spi-rx-bus-width = <4>;
@@ -220,23 +220,9 @@
 			};
 
 			partition@580000 {
-				label = "ubi";
-				reg = <0x580000 0x7a80000>;
-				compatible = "linux,ubi";
-
-				volumes {
-					ubi_fit_volume: ubi-volume-fit {
-						volname = "fit";
-					};
-
-					ubi_ubootenv: ubi-volume-ubootenv {
-						volname = "ubootenv";
-					};
-
-					ubi_ubootenv2: ubi-volume-ubootenv2 {
-						volname = "ubootenv2";
-					};
-				};
+				label = "diag-raw-tail";
+				reg = <0x580000 0xfa80000>;
+				read-only;
 			};
 		};
 	};
