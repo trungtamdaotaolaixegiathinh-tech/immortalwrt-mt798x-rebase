@@ -18,6 +18,7 @@
 #include <linux/gfp.h>
 #include <linux/slab.h>
 #include <linux/bits.h>
+#include <linux/bitmap.h>
 #include <linux/crc32.h>
 #include <linux/string.h>
 #include <linux/sched.h>
@@ -35,6 +36,7 @@ struct bmt_desc bmtd = {};
 #define HYC_V8_TEST_SIZE  0x00020000ULL
 #define HYC_V8_INSTALL_START 0x08000000ULL
 #define HYC_V8_INSTALL_SIZE  0x06000000ULL
+#define HYC_V8_DATA_BLOCKS 1920U
 
 enum hyc_v8_boot_mode {
 	HYC_V8_TEST,
@@ -44,10 +46,12 @@ enum hyc_v8_boot_mode {
 	HYC_V8_RO,
 };
 
-static enum hyc_v8_boot_mode hyc_v8_mode = HYC_V8_TEST;
+static enum hyc_v8_boot_mode hyc_v8_mode = HYC_V8_RO;
 static bool hyc_v8_guard;
 static bool hyc_v8_test_allowed;
 static bool hyc_v8_install_allowed;
+/* Physical block allowlist derived from the validated, immutable NMBM map. */
+static DECLARE_BITMAP(hyc_v8_phys_allowed, HYC_V8_DATA_BLOCKS);
 static int (*hyc_v8_original_write)(struct mtd_info *, loff_t,
 				    struct mtd_oob_ops *);
 static int (*hyc_v8_original_erase)(struct mtd_info *, struct erase_info *);
@@ -83,13 +87,19 @@ static bool hyc_v8_range_allowed(u64 start, u64 len)
 		hyc_v8_in_range(start, len, HYC_V8_INSTALL_START, HYC_V8_INSTALL_SIZE));
 }
 
-static bool hyc_v8_write_allowed(loff_t to, const struct mtd_oob_ops *ops)
+/* Common constraints for both logical and physical write callbacks. */
+static bool hyc_v8_data_write_allowed(loff_t to, const struct mtd_oob_ops *ops)
 {
 	return hyc_v8_mode != HYC_V8_CLEAR_TEST && to >= 0 && ops->datbuf &&
-	       hyc_v8_range_allowed((u64)to, ops->len) &&
-	       !ops->ooblen && !ops->oobbuf && !ops->ooboffs &&
+	       ops->len && !ops->ooblen && !ops->oobbuf && !ops->ooboffs &&
 	       ops->mode != MTD_OPS_RAW && !(to & (bmtd.pg_size - 1)) &&
 	       !(ops->len & (bmtd.pg_size - 1));
+}
+
+static bool hyc_v8_write_allowed(loff_t to, const struct mtd_oob_ops *ops)
+{
+	return hyc_v8_data_write_allowed(to, ops) &&
+	       hyc_v8_range_allowed((u64)to, ops->len);
 }
 
 static bool hyc_v8_erase_allowed(const struct erase_info *instr)
@@ -99,12 +109,26 @@ static bool hyc_v8_erase_allowed(const struct erase_info *instr)
 	       !(instr->len & (bmtd.blk_size - 1));
 }
 
-/* Independent physical-address guard. Only identity mappings are enabled. */
+/* Lower NAND callbacks receive PHYSICAL addresses. Check the allowlist,
+ * not the logical partition offsets. Never permit crossing a block here.
+ */
+static bool hyc_v8_phys_range_allowed(u64 start, u64 len)
+{
+	u64 block;
+
+	if (!len || start >= (u64)HYC_V8_DATA_BLOCKS * bmtd.blk_size ||
+	    len > bmtd.blk_size - (start & (bmtd.blk_size - 1)))
+		return false;
+	block = start >> bmtd.blk_shift;
+	return test_bit((unsigned long)block, hyc_v8_phys_allowed);
+}
+
 static int hyc_v8_raw_write(struct mtd_info *mtd, loff_t to,
 			    struct mtd_oob_ops *ops)
 {
 	if (!hyc_v8_guard || !hyc_v8_original_write ||
-	    !hyc_v8_write_allowed(to, ops)) {
+	    !hyc_v8_data_write_allowed(to, ops) ||
+	    !hyc_v8_phys_range_allowed((u64)to, ops->len)) {
 		ops->retlen = 0;
 		ops->oobretlen = 0;
 		return -EROFS;
@@ -115,7 +139,9 @@ static int hyc_v8_raw_write(struct mtd_info *mtd, loff_t to,
 static int hyc_v8_raw_erase(struct mtd_info *mtd, struct erase_info *instr)
 {
 	if (!hyc_v8_guard || !hyc_v8_original_erase ||
-	    !hyc_v8_erase_allowed(instr) || instr->len != bmtd.blk_size)
+	    (instr->addr & (bmtd.blk_size - 1)) ||
+	    instr->len != bmtd.blk_size ||
+	    !hyc_v8_phys_range_allowed(instr->addr, instr->len))
 		return -EROFS;
 	return hyc_v8_original_erase(mtd, instr);
 }
@@ -455,25 +481,76 @@ mtk_bmt_replace_ops(struct mtd_info *mtd)
 	mtd->_block_markbad = mtk_bmt_block_markbad;
 }
 
-/* Validate the complete selected interval, including aliases from outside. */
-static bool hyc_v8_identity_range(struct mtd_info *mtd, u64 base, u64 size)
+/* Validate the selected logical blocks against the live NMBM mapping.
+ * Only good, uniquely mapped physical blocks below the management region
+ * may be programmed. Check aliases from EVERY other logical block too.
+ */
+static bool hyc_v8_validate_range(struct mtd_info *mtd, u64 base, u64 size)
 {
-	u32 first = base / bmtd.blk_size;
-	u32 last = (base + size) / bmtd.blk_size;
-	u32 i;
-	int mapped;
+	DECLARE_BITMAP(selected, HYC_V8_DATA_BLOCKS);
+	u32 first = base >> bmtd.blk_shift;
+	u32 last = (base + size) >> bmtd.blk_shift;
+	u32 i, shifted = 0;
+	int mapped, bad;
 
-	for (i = 0; i < mtd->size / bmtd.blk_size; i++) {
+	bitmap_zero(selected, HYC_V8_DATA_BLOCKS);
+	if (first >= last || last > HYC_V8_DATA_BLOCKS ||
+	    (base & (bmtd.blk_size - 1)) || (size & (bmtd.blk_size - 1)))
+		return false;
+
+	for (i = first; i < last; i++) {
 		mapped = bmtd.ops->get_mapping_block(i);
-		if (i >= first && i < last) {
-			if (mapped != i ||
-			    bmtd._block_isbad(mtd, (loff_t)i << bmtd.blk_shift))
-				return false;
-		} else if (mapped >= (int)first && mapped < (int)last) {
+		if (mapped < 0 || mapped >= HYC_V8_DATA_BLOCKS ||
+		    test_and_set_bit(mapped, selected)) {
+			pr_warn("[HYC-V8-FC] map rejected: logical=%u physical=%d (invalid or duplicate)\n",
+				i, mapped);
+			return false;
+		}
+		bad = bmtd._block_isbad(mtd, (loff_t)mapped << bmtd.blk_shift);
+		if (bad) {
+			pr_warn("[HYC-V8-FC] map rejected: logical=%u physical=%d isbad=%d\n",
+				i, mapped, bad);
+			return false;
+		}
+		if (mapped != i)
+			shifted++;
+		cond_resched();
+	}
+	for (i = 0; i < HYC_V8_DATA_BLOCKS; i++) {
+		if (i >= first && i < last)
+			continue;
+		mapped = bmtd.ops->get_mapping_block(i);
+		if (mapped >= 0 && mapped < HYC_V8_DATA_BLOCKS &&
+		    test_bit(mapped, selected)) {
+			pr_warn("[HYC-V8-FC] map rejected: outside logical=%u aliases physical=%d\n",
+				i, mapped);
 			return false;
 		}
 	}
+	if (bitmap_intersects(hyc_v8_phys_allowed, selected, HYC_V8_DATA_BLOCKS)) {
+		pr_warn("[HYC-V8-FC] map rejected: target regions overlap\n");
+		return false;
+	}
+	bitmap_or(hyc_v8_phys_allowed, hyc_v8_phys_allowed, selected,
+		  HYC_V8_DATA_BLOCKS);
+	pr_info("[HYC-V8-FC] map validated: logical=%u..%u blocks=%u shifted=%u; physical allowlist unique\n",
+		first, last - 1, last - first, shifted);
 	return true;
+}
+
+/* Translate a logical address using the same immutable, approved map. */
+static loff_t hyc_v8_phys_addr(u64 off)
+{
+	int mapped;
+
+	if (off >= (u64)HYC_V8_DATA_BLOCKS * bmtd.blk_size)
+		return -EINVAL;
+	mapped = bmtd.ops->get_mapping_block(off >> bmtd.blk_shift);
+	if (mapped < 0 || mapped >= HYC_V8_DATA_BLOCKS ||
+	    !test_bit(mapped, hyc_v8_phys_allowed))
+		return -EINVAL;
+	return ((loff_t)mapped << bmtd.blk_shift) +
+	       (off & (bmtd.blk_size - 1));
 }
 
 /* Raw data AND spare area must be erased. A short/error read fails closed. */
@@ -491,11 +568,19 @@ static bool hyc_v8_blank_range(struct mtd_info *mtd, u64 base, u64 size)
 			.ooblen = mtd->oobsize,
 		};
 
-		ret = bmtd._read_oob(mtd, base + off, &ops);
+		loff_t phys = hyc_v8_phys_addr(base + off);
+
+		if (phys < 0)
+			return false;
+		ret = bmtd._read_oob(mtd, phys, &ops);
 		if (ret < 0 || ops.retlen != bmtd.pg_size ||
 		    ops.oobretlen != mtd->oobsize ||
-		    memchr_inv(bmtd.data_buf, 0xff, bmtd.pg_size + mtd->oobsize))
+		    memchr_inv(bmtd.data_buf, 0xff, bmtd.pg_size + mtd->oobsize)) {
+			pr_warn("[HYC-V8-FC] blank check rejected: logical=0x%llx physical=0x%llx ret=%d data=%zu oob=%zu\n",
+				(unsigned long long)(base + off),
+				(unsigned long long)phys, ret, ops.retlen, ops.oobretlen);
 			return false;
+		}
 		cond_resched();
 	}
 	return true;
@@ -519,7 +604,11 @@ static bool hyc_v8_existing_ubi(struct mtd_info *mtd)
 			.len = bmtd.pg_size,
 		};
 
-		ret = bmtd._read_oob(mtd, addr, &ops);
+		loff_t phys = hyc_v8_phys_addr(addr);
+
+		if (phys < 0)
+			return false;
+		ret = bmtd._read_oob(mtd, phys, &ops);
 		if (ret < 0 || ops.retlen != bmtd.pg_size ||
 		    memcmp(buf, "UBI#", 4) || buf[4] != 1 ||
 		    memcmp(buf + 16, "\x00\x00\x08\x00", 4) ||
@@ -544,18 +633,24 @@ static void hyc_v8_enable_test(struct mtd_info *mtd)
 	bool runtime = of_property_read_bool(mtd_get_of_node(mtd),
 					     "viettel,hyc-v8-runtime");
 
+	bitmap_zero(hyc_v8_phys_allowed, HYC_V8_DATA_BLOCKS);
+	pr_info("[HYC-V8-FC] mapped guard v8.1; mode=%d runtime=%d\n",
+		hyc_v8_mode, runtime);
 	if ((mtd->flags & MTD_WRITEABLE) ||
 	    bmtd.ops != &mtk_bmt_nmbm_ops ||
 	    mtd->size != 0x0f000000ULL ||
 	    bmtd.blk_size != HYC_V8_TEST_SIZE || bmtd.pg_size != 2048 ||
 	    mtd->oobsize != 128 ||
 	    !hyc_v8_original_write || !hyc_v8_original_erase ||
-	    mtd->_write || mtd->_panic_write)
+	    !bmtd._read_oob || !bmtd._block_isbad || !bmtd.ops->get_mapping_block ||
+	    mtd->_write || mtd->_panic_write) {
+		pr_warn("[HYC-V8-FC] guard rejected geometry or callbacks\n");
 		goto refuse;
+	}
 
 	if (runtime) {
 		if (hyc_v8_mode != HYC_V8_RUN ||
-		    !hyc_v8_identity_range(mtd, HYC_V8_INSTALL_START,
+		    !hyc_v8_validate_range(mtd, HYC_V8_INSTALL_START,
 					    HYC_V8_INSTALL_SIZE) ||
 		    !hyc_v8_existing_ubi(mtd))
 			goto refuse;
@@ -563,14 +658,14 @@ static void hyc_v8_enable_test(struct mtd_info *mtd)
 	} else {
 		if ((hyc_v8_mode != HYC_V8_TEST && hyc_v8_mode != HYC_V8_INSTALL &&
 		     hyc_v8_mode != HYC_V8_CLEAR_TEST) ||
-		    !hyc_v8_identity_range(mtd, HYC_V8_TEST_START, HYC_V8_TEST_SIZE))
+		    !hyc_v8_validate_range(mtd, HYC_V8_TEST_START, HYC_V8_TEST_SIZE))
 			goto refuse;
 		if (hyc_v8_mode != HYC_V8_CLEAR_TEST &&
 		    !hyc_v8_blank_range(mtd, HYC_V8_TEST_START, HYC_V8_TEST_SIZE))
 			goto refuse;
 		if (hyc_v8_mode == HYC_V8_INSTALL) {
 			pr_info("[HYC-V8-FC] checking entire 96 MiB install region; no writes\n");
-			if (!hyc_v8_identity_range(mtd, HYC_V8_INSTALL_START,
+			if (!hyc_v8_validate_range(mtd, HYC_V8_INSTALL_START,
 						    HYC_V8_INSTALL_SIZE) ||
 			    !hyc_v8_blank_range(mtd, HYC_V8_INSTALL_START,
 						 HYC_V8_INSTALL_SIZE))
@@ -594,6 +689,7 @@ static void hyc_v8_enable_test(struct mtd_info *mtd)
 	return;
 
 refuse:
+	bitmap_zero(hyc_v8_phys_allowed, HYC_V8_DATA_BLOCKS);
 	hyc_v8_test_allowed = false;
 	hyc_v8_install_allowed = false;
 	pr_warn("[HYC-V8-FC] permissions refused; all MTD read-only\n");
@@ -693,6 +789,7 @@ void mtk_bmt_detach(struct mtd_info *mtd)
 		mtd->_erase = hyc_v8_original_erase;
 	}
 	hyc_v8_guard = false;
+	bitmap_zero(hyc_v8_phys_allowed, HYC_V8_DATA_BLOCKS);
 	hyc_v8_test_allowed = false;
 	hyc_v8_install_allowed = false;
 	hyc_v8_original_write = NULL;

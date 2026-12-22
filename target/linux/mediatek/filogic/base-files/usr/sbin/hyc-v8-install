@@ -82,7 +82,7 @@ scratch="$(checked_mtd diag-write-test 131072 1024)"
 target="$(checked_mtd immortal-ubi 100663296 1024)"
 [ "$scratch" != "$target" ] || die "MTD alias"
 [ -z "$(find_ubi "$target")" ] || die "target already attached"
-# The kernel also checked raw OOB and identity mappings before allowing writes.
+# The kernel also checked raw OOB and unique live mappings before allowing writes.
 [ "$(hash "/dev/mtd${target}ro")" = 1773cd94181c5d8c9cef65dbf597f601c81154e3aa67ae1665eae079ffa8eec6 ] ||
 	die "96 MiB install region is not blank"
 
