@@ -18,30 +18,43 @@ flash as well.
  
  static int spinand_read_reg_op(struct spinand_device *spinand, u8 reg, u8 *val)
  {
-@@ -1609,6 +1610,22 @@ static int spinand_probe(struct spi_mem
+@@ -1609,6 +1610,35 @@ static int spinand_probe(struct spi_mem
  	if (ret)
  		return ret;
  
-+	/* V6 diagnostic: no NMBM attach/repair and no writable MTD. */
++	/* V7B diagnostic: read-only NMBM attach, fail closed. */
 +	if (of_property_read_bool(mtd_get_of_node(mtd), "viettel,hyc-ram-test")) {
 +		if (spinand->id.data[0] != 0xc9 || spinand->id.data[1] != 0x52 ||
 +		    mtd->size != 0x10000000ULL || mtd->writesize != 2048 ||
 +		    mtd->oobsize != 128 || mtd->erasesize != 0x20000) {
 +			dev_err(&spinand->spimem->spi->dev,
-+				"[HYC-V6-RAM] unexpected ID or geometry; refusing MTD registration\n");
++				"[HYC-V7B-RAM] unexpected ID or geometry; refusing MTD registration\n");
 +			ret = -ENODEV;
 +			goto err_spinand_cleanup;
 +		}
 +		mtd->flags &= ~MTD_WRITEABLE;
++		if (!of_property_read_bool(mtd_get_of_node(mtd), "mediatek,nmbm")) {
++			ret = -EINVAL;
++			goto err_spinand_cleanup;
++		}
++		ret = mtk_bmt_attach(mtd);
++		if (ret)
++			goto err_spinand_cleanup;
++		if (mtd->size != 0x0f000000ULL) {
++			dev_err(&spinand->spimem->spi->dev,
++				"[HYC-V7B-RAM] unexpected NMBM size; refusing MTD registration\n");
++			ret = -EINVAL;
++			goto err_spinand_cleanup;
++		}
 +		dev_info(&spinand->spimem->spi->dev,
-+			 "[HYC-V6-RAM] raw NAND read-only; BMT/NMBM skipped\n");
++			 "[HYC-V7B-RAM] NMBM 240 MiB read-only; no repair/remap\n");
 +	} else {
 +		mtk_bmt_attach(mtd);
 +	}
  	ret = mtd_device_register(mtd, NULL, 0);
  	if (ret)
  		goto err_spinand_cleanup;
-@@ -1616,6 +1633,7 @@ static int spinand_probe(struct spi_mem
+@@ -1616,6 +1646,7 @@ static int spinand_probe(struct spi_mem
  	return 0;
  
  err_spinand_cleanup:
@@ -49,7 +62,7 @@ flash as well.
  	spinand_cleanup(spinand);
  
  	return ret;
-@@ -1634,6 +1652,7 @@ static int spinand_remove(struct spi_mem
+@@ -1634,6 +1665,7 @@ static int spinand_remove(struct spi_mem
  	if (ret)
  		return ret;
  

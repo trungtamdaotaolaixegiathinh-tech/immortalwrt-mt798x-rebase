@@ -157,6 +157,7 @@
 		reg = <0>;
 
 		viettel,hyc-ram-test;
+		mediatek,nmbm;
 		spi-max-frequency = <52000000>;
 		spi-tx-bus-width = <4>;
 		spi-rx-bus-width = <4>;
@@ -196,7 +197,7 @@
 					#size-cells = <1>;
 
 					eeprom_factory_0: eeprom@0 {
-						reg = <0x0 0x1000>;
+						reg = <0x0 0x5000>;
 					};
 
 					macaddr_factory_24: macaddr@24 {
@@ -220,8 +221,38 @@
 			};
 
 			partition@580000 {
-				label = "diag-raw-tail";
-				reg = <0x580000 0xfa80000>;
+				label = "ubi";
+				reg = <0x580000 0x1e00000>;
+				read-only;
+			};
+
+			partition@2380000 {
+				label = "ubi2";
+				reg = <0x2380000 0x1e00000>;
+				read-only;
+			};
+
+			partition@4180000 {
+				label = "data";
+				reg = <0x4180000 0x1400000>;
+				read-only;
+			};
+
+			partition@5580000 {
+				label = "ugdata";
+				reg = <0x5580000 0x1900000>;
+				read-only;
+			};
+
+			partition@6e80000 {
+				label = "config";
+				reg = <0x6e80000 0x500000>;
+				read-only;
+			};
+
+			partition@7380000 {
+				label = "diag-logical-tail";
+				reg = <0x7380000 0x7c80000>;
 				read-only;
 			};
 		};

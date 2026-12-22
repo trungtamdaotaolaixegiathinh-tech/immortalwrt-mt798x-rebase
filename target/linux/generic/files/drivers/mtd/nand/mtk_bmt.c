@@ -97,6 +97,9 @@ mtk_bmt_remap_block(u32 block, u32 mapped_block, int copy_len)
 {
 	int start, end;
 
+	if (!(bmtd.mtd->flags & MTD_WRITEABLE))
+		return false;
+
 	if (!mapping_block_in_range(block, &start, &end))
 		return false;
 
@@ -183,6 +186,9 @@ mtk_bmt_write(struct mtd_info *mtd, loff_t to,
 	ops->retlen = 0;
 	ops->oobretlen = 0;
 
+	if (!(mtd->flags & MTD_WRITEABLE))
+		return -EROFS;
+
 	while (ops->retlen < ops->len || ops->oobretlen < ops->ooblen) {
 		u32 offset = to & (bmtd.blk_size - 1);
 		u32 block = to >> bmtd.blk_shift;
@@ -237,6 +243,9 @@ mtk_bmt_mtd_erase(struct mtd_info *mtd, struct erase_info *instr)
 	u16 orig_block;
 	int block;
 
+	if (!(mtd->flags & MTD_WRITEABLE))
+		return -EROFS;
+
 	start_addr = instr->addr & (~mtd->erasesize_mask);
 	end_addr = instr->addr + instr->len;
 
@@ -285,6 +294,9 @@ mtk_bmt_block_markbad(struct mtd_info *mtd, loff_t ofs)
 	u16 orig_block = ofs >> bmtd.blk_shift;
 	int block;
 
+	if (!(mtd->flags & MTD_WRITEABLE))
+		return -EROFS;
+
 	block = bmtd.ops->get_mapping_block(orig_block);
 	if (block < 0)
 		return -EIO;
@@ -292,6 +304,25 @@ mtk_bmt_block_markbad(struct mtd_info *mtd, loff_t ofs)
 	mtk_bmt_remap_block(orig_block, block, bmtd.blk_size);
 
 	return bmtd._block_markbad(mtd, (loff_t)block << bmtd.blk_shift);
+}
+
+/* Diagnostic MTDs must not expose writable lower callbacks to NMBM. */
+static int mtk_bmt_ro_write_oob(struct mtd_info *mtd, loff_t to,
+			       struct mtd_oob_ops *ops)
+{
+	ops->retlen = 0;
+	ops->oobretlen = 0;
+	return -EROFS;
+}
+
+static int mtk_bmt_ro_erase(struct mtd_info *mtd, struct erase_info *instr)
+{
+	return -EROFS;
+}
+
+static int mtk_bmt_ro_markbad(struct mtd_info *mtd, loff_t ofs)
+{
+	return -EROFS;
 }
 
 static void
@@ -302,6 +333,12 @@ mtk_bmt_replace_ops(struct mtd_info *mtd)
 	bmtd._erase = mtd->_erase;
 	bmtd._block_isbad = mtd->_block_isbad;
 	bmtd._block_markbad = mtd->_block_markbad;
+
+	if (!(mtd->flags & MTD_WRITEABLE)) {
+		bmtd._write_oob = mtk_bmt_ro_write_oob;
+		bmtd._erase = mtk_bmt_ro_erase;
+		bmtd._block_markbad = mtk_bmt_ro_markbad;
+	}
 
 	mtd->_read_oob = mtk_bmt_read;
 	mtd->_write_oob = mtk_bmt_write;
@@ -458,7 +495,8 @@ int mtk_bmt_attach(struct mtd_info *mtd)
 	if (ret)
 		goto error;
 
-	mtk_bmt_add_debugfs();
+	if (mtd->flags & MTD_WRITEABLE)
+		mtk_bmt_add_debugfs();
 	return 0;
 
 error:

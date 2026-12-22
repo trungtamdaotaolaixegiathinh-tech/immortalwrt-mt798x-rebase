@@ -1937,6 +1937,17 @@ static bool nmbm_load_info_table(struct nmbm_instance *ni, uint32_t ba,
 	/* Regenerate the info table cache from the final selected info table */
 	nmbm_generate_info_table_cache(ni);
 
+	if (!(bmtd.mtd->flags & MTD_WRITEABLE)) {
+		ni->protected = 1;
+		if (!ni->backup_table_ba ||
+		    main_table_write_count != backup_table_write_count) {
+			nlog_err(ni, "Read-only NMBM: two matching info table generations required\n");
+			return false;
+		}
+		nlog_info(ni, "Read-only NMBM: existing tables loaded; repair skipped\n");
+		return true;
+	}
+
 	/*
 	 * If only one table exists, try to write another table.
 	 * If two tables have different write count, try to update info table
@@ -2217,6 +2228,9 @@ static bool remap_block_nmbm(u16 block, u16 mapped_block, int copy_len)
 	struct nmbm_instance *ni = bmtd.ni;
 	int new_block;
 
+	if (!(bmtd.mtd->flags & MTD_WRITEABLE))
+		return false;
+
 	if (block >= ni->data_block_count)
 		return false;
 
@@ -2261,7 +2275,8 @@ static int mtk_bmt_init_nmbm(struct device_node *np)
 		ni->max_reserved_blocks = 256;
 	if (of_property_read_bool(np, "mediatek,empty-page-ecc-protected"))
 		ni->empty_page_ecc_ok = true;
-	if (of_property_read_bool(np, "mediatek,bmt-force-create"))
+	if ((bmtd.mtd->flags & MTD_WRITEABLE) &&
+	    of_property_read_bool(np, "mediatek,bmt-force-create"))
 		ni->force_create = true;
 
 	ret = nmbm_attach(ni);
@@ -2302,6 +2317,9 @@ static void unmap_block_nmbm(u16 block)
 	struct nmbm_instance *ni = bmtd.ni;
 	int start, offset;
 	int new_block;
+
+	if (!(bmtd.mtd->flags & MTD_WRITEABLE))
+		return;
 
 	if (block >= ni->data_block_count)
 		return;
