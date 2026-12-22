@@ -152,11 +152,12 @@
 	#size-cells = <0>;
 	status = "okay";
 
-	spi_nand@0 {
+	hyc_nand: spi_nand@0 {
 		compatible = "spi-nand";
 		reg = <0>;
 
 		viettel,hyc-ram-test;
+		viettel,hyc-v8-write-test;
 		mediatek,nmbm;
 		spi-max-frequency = <52000000>;
 		spi-tx-bus-width = <4>;
@@ -220,19 +221,19 @@
 				read-only;
 			};
 
-			partition@580000 {
+			stock_ubi: partition@580000 {
 				label = "ubi";
 				reg = <0x580000 0x1e00000>;
 				read-only;
 			};
 
-			partition@2380000 {
+			stock_ubi2: partition@2380000 {
 				label = "ubi2";
 				reg = <0x2380000 0x1e00000>;
 				read-only;
 			};
 
-			partition@4180000 {
+			stock_data: partition@4180000 {
 				label = "data";
 				reg = <0x4180000 0x1400000>;
 				read-only;
@@ -251,8 +252,25 @@
 			};
 
 			partition@7380000 {
-				label = "diag-logical-tail";
-				reg = <0x7380000 0x7c80000>;
+				label = "diag-tail-reserved";
+				reg = <0x7380000 0xc80000>;
+				read-only;
+			};
+
+			hyc_ubi: partition@8000000 {
+				label = "immortal-ubi";
+				reg = <0x8000000 0x6000000>;
+				/* No linux,ubi in recovery: installer attaches manually. */
+			};
+
+			hyc_scratch: partition@e000000 {
+				label = "diag-write-test";
+				reg = <0xe000000 0x20000>;
+			};
+
+			partition@e020000 {
+				label = "diag-logical-tail-after";
+				reg = <0xe020000 0xfe0000>;
 				read-only;
 			};
 		};

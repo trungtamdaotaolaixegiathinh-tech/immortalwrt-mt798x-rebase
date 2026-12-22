@@ -2228,7 +2228,7 @@ static bool remap_block_nmbm(u16 block, u16 mapped_block, int copy_len)
 	struct nmbm_instance *ni = bmtd.ni;
 	int new_block;
 
-	if (!(bmtd.mtd->flags & MTD_WRITEABLE))
+	if (ni->protected || !(bmtd.mtd->flags & MTD_WRITEABLE))
 		return false;
 
 	if (block >= ni->data_block_count)
@@ -2318,7 +2318,7 @@ static void unmap_block_nmbm(u16 block)
 	int start, offset;
 	int new_block;
 
-	if (!(bmtd.mtd->flags & MTD_WRITEABLE))
+	if (ni->protected || !(bmtd.mtd->flags & MTD_WRITEABLE))
 		return;
 
 	if (block >= ni->data_block_count)

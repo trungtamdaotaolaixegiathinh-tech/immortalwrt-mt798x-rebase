@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/* Same hardware, separate DT for the NAND-installed FIT image. */
+#include "mt7981b-viettel-32x6.dts"
+
+/ {
+	chosen {
+		rootdisk = <&hyc_fit_volume>;
+	};
+};
+
+&hyc_nand {
+	viettel,hyc-v8-runtime;
+};
+
+&hyc_scratch {
+	read-only;
+};
+
+/* Avoid the generic auto-attach of the OEM partitions on the runtime image. */
+&stock_ubi {
+	label = "stock-ubi";
+};
+
+&stock_ubi2 {
+	label = "stock-ubi2";
+};
+
+&stock_data {
+	label = "stock-data";
+};
+
+&hyc_ubi {
+	compatible = "linux,ubi";
+	volumes {
+		hyc_fit_volume: ubi-volume-fit {
+			volname = "fit";
+		};
+	};
+};

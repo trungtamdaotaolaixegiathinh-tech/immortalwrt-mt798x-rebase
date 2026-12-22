@@ -14,12 +14,111 @@
  */
 
 #include <linux/module.h>
+#include <linux/init.h>
 #include <linux/gfp.h>
 #include <linux/slab.h>
 #include <linux/bits.h>
+#include <linux/crc32.h>
+#include <linux/string.h>
+#include <linux/sched.h>
 #include "mtk_bmt.h"
 
 struct bmt_desc bmtd = {};
+
+/*
+ * HYC V8 FC: initial NMBM attach remains read-only. Only the diagnostic
+ * block or the separately verified ImmortalWrt region can be written.
+ * The bootloader, OEM data and NMBM management area remain inaccessible
+ * to the write callbacks. No table repair/remap or raw/OOB writes.
+ */
+#define HYC_V8_TEST_START 0x0e000000ULL
+#define HYC_V8_TEST_SIZE  0x00020000ULL
+#define HYC_V8_INSTALL_START 0x08000000ULL
+#define HYC_V8_INSTALL_SIZE  0x06000000ULL
+
+enum hyc_v8_boot_mode {
+	HYC_V8_TEST,
+	HYC_V8_INSTALL,
+	HYC_V8_RUN,
+	HYC_V8_CLEAR_TEST,
+	HYC_V8_RO,
+};
+
+static enum hyc_v8_boot_mode hyc_v8_mode = HYC_V8_TEST;
+static bool hyc_v8_guard;
+static bool hyc_v8_test_allowed;
+static bool hyc_v8_install_allowed;
+static int (*hyc_v8_original_write)(struct mtd_info *, loff_t,
+				    struct mtd_oob_ops *);
+static int (*hyc_v8_original_erase)(struct mtd_info *, struct erase_info *);
+
+/* Built-in BMT (CONFIG_MTD_NAND_MTK_BMT=y); explicit per-boot mode. */
+static int __init hyc_v8_mode_setup(char *val)
+{
+	if (!strcmp(val, "test"))
+		hyc_v8_mode = HYC_V8_TEST;
+	else if (!strcmp(val, "install"))
+		hyc_v8_mode = HYC_V8_INSTALL;
+	else if (!strcmp(val, "run"))
+		hyc_v8_mode = HYC_V8_RUN;
+	else if (!strcmp(val, "clear-test"))
+		hyc_v8_mode = HYC_V8_CLEAR_TEST;
+	else
+		hyc_v8_mode = HYC_V8_RO;
+	return 1;
+}
+__setup("hyc_v8=", hyc_v8_mode_setup);
+
+static bool hyc_v8_in_range(u64 start, u64 len, u64 base, u64 size)
+{
+	return len && start >= base && start < base + size &&
+	       len <= base + size - start;
+}
+
+static bool hyc_v8_range_allowed(u64 start, u64 len)
+{
+	return (hyc_v8_test_allowed &&
+		hyc_v8_in_range(start, len, HYC_V8_TEST_START, HYC_V8_TEST_SIZE)) ||
+	       (hyc_v8_install_allowed &&
+		hyc_v8_in_range(start, len, HYC_V8_INSTALL_START, HYC_V8_INSTALL_SIZE));
+}
+
+static bool hyc_v8_write_allowed(loff_t to, const struct mtd_oob_ops *ops)
+{
+	return hyc_v8_mode != HYC_V8_CLEAR_TEST && to >= 0 && ops->datbuf &&
+	       hyc_v8_range_allowed((u64)to, ops->len) &&
+	       !ops->ooblen && !ops->oobbuf && !ops->ooboffs &&
+	       ops->mode != MTD_OPS_RAW && !(to & (bmtd.pg_size - 1)) &&
+	       !(ops->len & (bmtd.pg_size - 1));
+}
+
+static bool hyc_v8_erase_allowed(const struct erase_info *instr)
+{
+	return hyc_v8_range_allowed(instr->addr, instr->len) &&
+	       !(instr->addr & (bmtd.blk_size - 1)) &&
+	       !(instr->len & (bmtd.blk_size - 1));
+}
+
+/* Independent physical-address guard. Only identity mappings are enabled. */
+static int hyc_v8_raw_write(struct mtd_info *mtd, loff_t to,
+			    struct mtd_oob_ops *ops)
+{
+	if (!hyc_v8_guard || !hyc_v8_original_write ||
+	    !hyc_v8_write_allowed(to, ops)) {
+		ops->retlen = 0;
+		ops->oobretlen = 0;
+		return -EROFS;
+	}
+	return hyc_v8_original_write(mtd, to, ops);
+}
+
+static int hyc_v8_raw_erase(struct mtd_info *mtd, struct erase_info *instr)
+{
+	if (!hyc_v8_guard || !hyc_v8_original_erase ||
+	    !hyc_v8_erase_allowed(instr) || instr->len != bmtd.blk_size)
+		return -EROFS;
+	return hyc_v8_original_erase(mtd, instr);
+}
 
 /* -------- Nand operations wrapper -------- */
 int bbt_nand_copy(u16 dest_blk, u16 src_blk, loff_t max_offset)
@@ -97,7 +196,7 @@ mtk_bmt_remap_block(u32 block, u32 mapped_block, int copy_len)
 {
 	int start, end;
 
-	if (!(bmtd.mtd->flags & MTD_WRITEABLE))
+	if (hyc_v8_guard || !(bmtd.mtd->flags & MTD_WRITEABLE))
 		return false;
 
 	if (!mapping_block_in_range(block, &start, &end))
@@ -188,6 +287,8 @@ mtk_bmt_write(struct mtd_info *mtd, loff_t to,
 
 	if (!(mtd->flags & MTD_WRITEABLE))
 		return -EROFS;
+	if (hyc_v8_guard && !hyc_v8_write_allowed(to, ops))
+		return -EROFS;
 
 	while (ops->retlen < ops->len || ops->oobretlen < ops->ooblen) {
 		u32 offset = to & (bmtd.blk_size - 1);
@@ -245,6 +346,8 @@ mtk_bmt_mtd_erase(struct mtd_info *mtd, struct erase_info *instr)
 
 	if (!(mtd->flags & MTD_WRITEABLE))
 		return -EROFS;
+	if (hyc_v8_guard && !hyc_v8_erase_allowed(instr))
+		return -EROFS;
 
 	start_addr = instr->addr & (~mtd->erasesize_mask);
 	end_addr = instr->addr + instr->len;
@@ -294,7 +397,7 @@ mtk_bmt_block_markbad(struct mtd_info *mtd, loff_t ofs)
 	u16 orig_block = ofs >> bmtd.blk_shift;
 	int block;
 
-	if (!(mtd->flags & MTD_WRITEABLE))
+	if (hyc_v8_guard || !(mtd->flags & MTD_WRITEABLE))
 		return -EROFS;
 
 	block = bmtd.ops->get_mapping_block(orig_block);
@@ -335,6 +438,11 @@ mtk_bmt_replace_ops(struct mtd_info *mtd)
 	bmtd._block_markbad = mtd->_block_markbad;
 
 	if (!(mtd->flags & MTD_WRITEABLE)) {
+		if (of_property_read_bool(mtd_get_of_node(mtd),
+					  "viettel,hyc-v8-write-test")) {
+			hyc_v8_original_write = bmtd._write_oob;
+			hyc_v8_original_erase = bmtd._erase;
+		}
 		bmtd._write_oob = mtk_bmt_ro_write_oob;
 		bmtd._erase = mtk_bmt_ro_erase;
 		bmtd._block_markbad = mtk_bmt_ro_markbad;
@@ -345,6 +453,150 @@ mtk_bmt_replace_ops(struct mtd_info *mtd)
 	mtd->_erase = mtk_bmt_mtd_erase;
 	mtd->_block_isbad = mtk_bmt_block_isbad;
 	mtd->_block_markbad = mtk_bmt_block_markbad;
+}
+
+/* Validate the complete selected interval, including aliases from outside. */
+static bool hyc_v8_identity_range(struct mtd_info *mtd, u64 base, u64 size)
+{
+	u32 first = base / bmtd.blk_size;
+	u32 last = (base + size) / bmtd.blk_size;
+	u32 i;
+	int mapped;
+
+	for (i = 0; i < mtd->size / bmtd.blk_size; i++) {
+		mapped = bmtd.ops->get_mapping_block(i);
+		if (i >= first && i < last) {
+			if (mapped != i ||
+			    bmtd._block_isbad(mtd, (loff_t)i << bmtd.blk_shift))
+				return false;
+		} else if (mapped >= (int)first && mapped < (int)last) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Raw data AND spare area must be erased. A short/error read fails closed. */
+static bool hyc_v8_blank_range(struct mtd_info *mtd, u64 base, u64 size)
+{
+	u64 off;
+	int ret;
+
+	for (off = 0; off < size; off += bmtd.pg_size) {
+		struct mtd_oob_ops ops = {
+			.mode = MTD_OPS_RAW,
+			.datbuf = bmtd.data_buf,
+			.len = bmtd.pg_size,
+			.oobbuf = bmtd.data_buf + bmtd.pg_size,
+			.ooblen = mtd->oobsize,
+		};
+
+		ret = bmtd._read_oob(mtd, base + off, &ops);
+		if (ret < 0 || ops.retlen != bmtd.pg_size ||
+		    ops.oobretlen != mtd->oobsize ||
+		    memchr_inv(bmtd.data_buf, 0xff, bmtd.pg_size + mtd->oobsize))
+			return false;
+		cond_resched();
+	}
+	return true;
+}
+
+/* Require two valid UBI EC headers, allowing the first PEB to be erased. */
+static bool hyc_v8_existing_ubi(struct mtd_info *mtd)
+{
+	u64 addr;
+	unsigned int found = 0;
+	int ret;
+	u32 expected;
+	u8 *buf = bmtd.data_buf;
+
+	for (addr = HYC_V8_INSTALL_START;
+	     addr < HYC_V8_INSTALL_START + HYC_V8_INSTALL_SIZE;
+	     addr += bmtd.blk_size) {
+		struct mtd_oob_ops ops = {
+			.mode = MTD_OPS_PLACE_OOB,
+			.datbuf = buf,
+			.len = bmtd.pg_size,
+		};
+
+		ret = bmtd._read_oob(mtd, addr, &ops);
+		if (ret < 0 || ops.retlen != bmtd.pg_size ||
+		    memcmp(buf, "UBI#", 4) || buf[4] != 1 ||
+		    memcmp(buf + 16, "\x00\x00\x08\x00", 4) ||
+		    memcmp(buf + 20, "\x00\x00\x10\x00", 4))
+			continue;
+		expected = ((u32)buf[60] << 24) | ((u32)buf[61] << 16) |
+			   ((u32)buf[62] << 8) | buf[63];
+		if (crc32_le(~0U, buf, 60) == expected && ++found == 2)
+			return true;
+		cond_resched();
+	}
+	return false;
+}
+
+/*
+ * Recovery DT may enable only test/install. Runtime DT may enable run only.
+ * A failed test/blank/mapping check leaves the entire MTD master read-only.
+ * Neither this function nor probe erases or programs anything.
+ */
+static void hyc_v8_enable_test(struct mtd_info *mtd)
+{
+	bool runtime = of_property_read_bool(mtd_get_of_node(mtd),
+					     "viettel,hyc-v8-runtime");
+
+	if ((mtd->flags & MTD_WRITEABLE) ||
+	    bmtd.ops != &mtk_bmt_nmbm_ops ||
+	    mtd->size != 0x0f000000ULL ||
+	    bmtd.blk_size != HYC_V8_TEST_SIZE || bmtd.pg_size != 2048 ||
+	    mtd->oobsize != 128 ||
+	    !hyc_v8_original_write || !hyc_v8_original_erase ||
+	    mtd->_write || mtd->_panic_write)
+		goto refuse;
+
+	if (runtime) {
+		if (hyc_v8_mode != HYC_V8_RUN ||
+		    !hyc_v8_identity_range(mtd, HYC_V8_INSTALL_START,
+					    HYC_V8_INSTALL_SIZE) ||
+		    !hyc_v8_existing_ubi(mtd))
+			goto refuse;
+		hyc_v8_install_allowed = true;
+	} else {
+		if ((hyc_v8_mode != HYC_V8_TEST && hyc_v8_mode != HYC_V8_INSTALL &&
+		     hyc_v8_mode != HYC_V8_CLEAR_TEST) ||
+		    !hyc_v8_identity_range(mtd, HYC_V8_TEST_START, HYC_V8_TEST_SIZE))
+			goto refuse;
+		if (hyc_v8_mode != HYC_V8_CLEAR_TEST &&
+		    !hyc_v8_blank_range(mtd, HYC_V8_TEST_START, HYC_V8_TEST_SIZE))
+			goto refuse;
+		if (hyc_v8_mode == HYC_V8_INSTALL) {
+			pr_info("[HYC-V8-FC] checking entire 96 MiB install region; no writes\n");
+			if (!hyc_v8_identity_range(mtd, HYC_V8_INSTALL_START,
+						    HYC_V8_INSTALL_SIZE) ||
+			    !hyc_v8_blank_range(mtd, HYC_V8_INSTALL_START,
+						 HYC_V8_INSTALL_SIZE))
+				goto refuse;
+			hyc_v8_install_allowed = true;
+		}
+		hyc_v8_test_allowed = true;
+	}
+
+	hyc_v8_guard = true;
+	bmtd._write_oob = hyc_v8_raw_write;
+	bmtd._erase = hyc_v8_raw_erase;
+	/* _block_markbad remains read-only. NMBM tables stay protected. */
+	mtd->flags |= MTD_WRITEABLE;
+	pr_info("[HYC-V8-FC] mode=%s, scratch=%s, immortal-ubi=%s; no repair/remap\n",
+		hyc_v8_mode == HYC_V8_RUN ? "run" :
+		hyc_v8_mode == HYC_V8_INSTALL ? "install" :
+		hyc_v8_mode == HYC_V8_CLEAR_TEST ? "clear-test" : "test",
+		hyc_v8_test_allowed ? "rw" : "ro",
+		hyc_v8_install_allowed ? "rw" : "ro");
+	return;
+
+refuse:
+	hyc_v8_test_allowed = false;
+	hyc_v8_install_allowed = false;
+	pr_warn("[HYC-V8-FC] permissions refused; all MTD read-only\n");
 }
 
 static int mtk_bmt_debug_repair(void *data, u64 val)
@@ -435,6 +687,17 @@ void mtk_bmt_detach(struct mtd_info *mtd)
 	mtd->_block_markbad = bmtd._block_markbad;
 	mtd->size = bmtd.total_blks << bmtd.blk_shift;
 
+	if (hyc_v8_original_write || hyc_v8_original_erase) {
+		mtd->flags &= ~MTD_WRITEABLE;
+		mtd->_write_oob = hyc_v8_original_write;
+		mtd->_erase = hyc_v8_original_erase;
+	}
+	hyc_v8_guard = false;
+	hyc_v8_test_allowed = false;
+	hyc_v8_install_allowed = false;
+	hyc_v8_original_write = NULL;
+	hyc_v8_original_erase = NULL;
+
 	memset(&bmtd, 0, sizeof(bmtd));
 }
 
@@ -495,7 +758,10 @@ int mtk_bmt_attach(struct mtd_info *mtd)
 	if (ret)
 		goto error;
 
-	if (mtd->flags & MTD_WRITEABLE)
+	if (of_property_read_bool(np, "viettel,hyc-v8-write-test") &&
+	    of_property_read_bool(np, "viettel,hyc-ram-test"))
+		hyc_v8_enable_test(mtd);
+	else if (mtd->flags & MTD_WRITEABLE)
 		mtk_bmt_add_debugfs();
 	return 0;
 

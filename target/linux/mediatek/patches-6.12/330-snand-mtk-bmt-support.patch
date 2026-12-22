@@ -22,13 +22,13 @@ flash as well.
  	if (ret)
  		return ret;
  
-+	/* V7B diagnostic: read-only NMBM attach, fail closed. */
++	/* V8 diagnostic: attach NMBM read-only before guarded test. */
 +	if (of_property_read_bool(mtd_get_of_node(mtd), "viettel,hyc-ram-test")) {
 +		if (spinand->id.data[0] != 0xc9 || spinand->id.data[1] != 0x52 ||
 +		    mtd->size != 0x10000000ULL || mtd->writesize != 2048 ||
 +		    mtd->oobsize != 128 || mtd->erasesize != 0x20000) {
 +			dev_err(&spinand->spimem->spi->dev,
-+				"[HYC-V7B-RAM] unexpected ID or geometry; refusing MTD registration\n");
++				"[HYC-V8-FC] unexpected ID or geometry; refusing MTD registration\n");
 +			ret = -ENODEV;
 +			goto err_spinand_cleanup;
 +		}
@@ -42,12 +42,12 @@ flash as well.
 +			goto err_spinand_cleanup;
 +		if (mtd->size != 0x0f000000ULL) {
 +			dev_err(&spinand->spimem->spi->dev,
-+				"[HYC-V7B-RAM] unexpected NMBM size; refusing MTD registration\n");
++				"[HYC-V8-FC] unexpected NMBM size; refusing MTD registration\n");
 +			ret = -EINVAL;
 +			goto err_spinand_cleanup;
 +		}
 +		dev_info(&spinand->spimem->spi->dev,
-+			 "[HYC-V7B-RAM] NMBM 240 MiB read-only; no repair/remap\n");
++			 "[HYC-V8-FC] NMBM 240 MiB; guarded test only; no repair/remap\n");
 +	} else {
 +		mtk_bmt_attach(mtd);
 +	}

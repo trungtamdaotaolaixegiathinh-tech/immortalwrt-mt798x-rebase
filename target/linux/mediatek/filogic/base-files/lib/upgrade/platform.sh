@@ -109,6 +109,13 @@ xiaomi_initial_setup()
 platform_do_upgrade() {
 	local board=$(board_name)
 
+	# HYC V8 FC: initial install uses the guarded installer only.
+	# Do not let a generic sysupgrade select or format any OEM slot.
+	if [ "$board" = "viettel,32x6" ]; then
+		echo "HYC V8 FC: generic sysupgrade is disabled; use guarded recovery."
+		return 1
+	fi
+
 	case "$board" in
 	abt,asr3000|\
 	acer,predator-w6x-ubootmod|\

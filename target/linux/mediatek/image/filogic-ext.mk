@@ -173,23 +173,23 @@ TARGET_DEVICES += sl_3000-emmc
 define Device/viettel_32x6
   DEVICE_VENDOR := Viettel
   DEVICE_MODEL := 32X6
-  DEVICE_DTS := mt7981b-viettel-32x6
+  DEVICE_DTS := mt7981b-viettel-32x6 mt7981b-viettel-32x6-hyc-runtime
   DEVICE_DTS_DIR := ../dts-ext
   SUPPORTED_DEVICES := viettel,32x6
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
   PAGESIZE := 2048
-  IMAGE_SIZE := 114688k
+  IMAGE_SIZE := 81920k
   KERNEL_IN_UBI := 1
-  UBOOTENV_IN_UBI := 1
+  UBOOTENV_IN_UBI :=
   IMAGES := sysupgrade.itb
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
   IMAGE/sysupgrade.itb := append-kernel | \
-	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-static-with-rootfs | \
-	append-metadata
+	fit gzip $$(KDIR)/image-$$(lastword $$(DEVICE_DTS)).dtb external-static-with-rootfs | \
+	append-metadata | check-size
 endef
 TARGET_DEVICES += viettel_32x6
 

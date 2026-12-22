@@ -1,0 +1,130 @@
+#!/bin/sh
+# One-time HYC V8 FC installer. Never selects an OEM partition.
+set -eu
+die() { echo "ABORT: $*" >&2; exit 1; }
+hash() {
+	local sum
+	sum="$(sha256sum "$1")" || die "read/hash error: $1"
+	sum="${sum%% *}"
+	case "$sum" in *[!0123456789abcdef]*) die "invalid digest: $1";; esac
+	[ "${#sum}" -eq 64 ] || die "empty digest: $1"
+	echo "$sum"
+}
+mtdnum() {
+	awk -v n="$1" '$4 == "\"" n "\"" {sub(/:$/, "", $1); sub(/^mtd/, "", $1); print $1}' /proc/mtd
+}
+checked_mtd() {
+	local n size writable flags
+	n="$(mtdnum "$1")"
+	case "$n" in ""|*[!0-9]*) die "missing/duplicate MTD $1";; esac
+	size="$(cat "/sys/class/mtd/mtd$n/size")"
+	[ "$size" = "$2" ] || die "$1 size differs"
+	flags="$(cat "/sys/class/mtd/mtd$n/flags")"
+	writable=$((flags & 0x400))
+	[ "$writable" = "$3" ] || die "$1 unexpected write flag $flags"
+	[ "$(cat "/sys/class/mtd/mtd$n/erasesize")" = 131072 ] || die "$1 erase geometry"
+	[ "$(cat "/sys/class/mtd/mtd$n/writesize")" = 2048 ] || die "$1 page geometry"
+	echo "$n"
+}
+find_ubi() {
+	local f
+	for f in /sys/class/ubi/ubi[0-9]*/mtd_num; do
+		[ -f "$f" ] || continue
+		[ "$(cat "$f")" = "$1" ] || continue
+		basename "$(dirname "$f")"
+	done
+}
+find_vol() {
+	local f
+	for f in /sys/class/ubi/"$1"_[0-9]*/name; do
+		[ -f "$f" ] || continue
+		[ "$(cat "$f")" = "$2" ] || continue
+		basename "$(dirname "$f")"
+	done
+}
+snapshot() {
+	for spec in 'BL2:1048576' 'u-boot-env:524288' 'Factory:2097152' 		'FIP:2097152' 'ubi:31457280' 'ubi2:31457280' 'data:20971520' 		'ugdata:26214400' 'config:5242880' 'diag-tail-reserved:13107200' 		'diag-logical-tail-after:16646144'; do
+		n="$(checked_mtd "${spec%:*}" "${spec#*:}" 0)"
+		h="$(hash "/dev/mtd${n}ro")" || die "protected MTD read failed"
+		echo "$spec $h"
+	done
+}
+
+[ "$#" -eq 3 ] && [ "$1" = "--install" ] ||
+	die "usage: hyc-v8-install --install /tmp/firmware-sysupgrade.itb SHA256"
+image="$2"
+want="$3"
+[ -f "$image" ] || die "image not found"
+case "$image" in /tmp/*-sysupgrade.itb) ;; *) die "use V8 FC sysupgrade.itb in /tmp";; esac
+case "$want" in *[!0123456789abcdefABCDEF]*) die "invalid SHA256";; esac
+[ "${#want}" -eq 64 ] || die "invalid SHA256 length"
+want="$(echo "$want" | tr 'A-F' 'a-f')"
+[ "$(cat /tmp/sysinfo/board_name)" = "viettel,32x6" ] || die "wrong board"
+case " $(cat /proc/cmdline) " in *" hyc_v8=install "*) ;; *) die "boot recovery with hyc_v8=install";; esac
+case "$(awk '$2 == "/" {t=$3} END {print t}' /proc/mounts)" in
+	tmpfs|rootfs|ramfs) ;; *) die "not running from RAM initramfs";;
+esac
+dmesg | grep -Fq '[HYC-V8-FC] mode=install, scratch=rw, immortal-ubi=rw; no repair/remap' ||
+	die "kernel did not authorize install mode"
+
+for c in mtd ubiformat ubiattach ubidetach ubimkvol ubiupdatevol ubinfo 	fit_check_sign sysupgrade sha256sum dd head cmp mktemp strings; do
+	command -v "$c" >/dev/null || die "missing tool $c"
+done
+sz="$(wc -c < "$image" | tr -d ' ')"
+[ "$sz" -gt 1048576 ] && [ "$sz" -le 83886080 ] || die "FIT image size outside supported limit (80 MiB)"
+[ "$(hash "$image")" = "$want" ] || die "image SHA256 mismatch"
+sysupgrade -T "$image" || die "sysupgrade image validation failed"
+fit_check_sign -f "$image" >/dev/null || die "FIT integrity validation failed"
+strings "$image" | grep -Fxq 'viettel,hyc-v8-runtime' ||
+	die "image lacks the V8 FC runtime DT marker"
+
+scratch="$(checked_mtd diag-write-test 131072 1024)"
+target="$(checked_mtd immortal-ubi 100663296 1024)"
+[ "$scratch" != "$target" ] || die "MTD alias"
+[ -z "$(find_ubi "$target")" ] || die "target already attached"
+# The kernel also checked raw OOB and identity mappings before allowing writes.
+[ "$(hash "/dev/mtd${target}ro")" = 1773cd94181c5d8c9cef65dbf597f601c81154e3aa67ae1665eae079ffa8eec6 ] ||
+	die "96 MiB install region is not blank"
+
+tmp="$(mktemp -d /tmp/hyc-v8.XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+snapshot > "$tmp/before"
+# Verify all stock and reserved MTDs are stable across the scratch test.
+blank=b5a41c3758763bbec72769fab4a2533bf2db0b6312d93d25a695f9e4b9e02260
+[ "$(hash "/dev/mtd${scratch}ro")" = "$blank" ] || die "scratch not blank"
+dd if=/dev/urandom of="$tmp/pattern" bs=2048 count=64
+echo "Phase 1: write/read/erase only diag-write-test"
+mtd write "$tmp/pattern" diag-write-test || die "scratch program failed"
+[ "$(hash "/dev/mtd${scratch}ro")" = "$(hash "$tmp/pattern")" ] || die "scratch readback mismatch"
+mtd erase diag-write-test || die "scratch erase failed"
+[ "$(hash "/dev/mtd${scratch}ro")" = "$blank" ] || die "scratch erase readback mismatch"
+[ "$(cat "/sys/class/mtd/mtd$scratch/ecc_failures")" = 0 ] || die "scratch ECC failure"
+snapshot > "$tmp/after-test"
+cmp -s "$tmp/before" "$tmp/after-test" || die "protected NAND changed during scratch test"
+echo "Scratch test PASSED. No OEM partition changed."
+echo "About to format ONLY immortal-ubi (96 MiB), not OEM ubi/ubi2."
+printf 'Type INSTALL-32X6 to continue: '
+read -r answer
+[ "$answer" = "INSTALL-32X6" ] || die "not confirmed"
+# This is the first write to the new 96 MiB region.
+ubiformat "/dev/mtd$target" -y || die "ubiformat failed"
+ubiattach -m "$target" || die "ubiattach failed"
+ubi="$(find_ubi "$target")"
+case "$ubi" in ubi[0-9]*) ;; *) die "cannot locate newly attached UBI";; esac
+[ "$(cat "/sys/class/ubi/$ubi/mtd_num")" = "$target" ] || die "UBI target mismatch"
+ubimkvol "/dev/$ubi" -N fit -s "$sz" || die "cannot create fit volume"
+fitvol="$(find_vol "$ubi" fit)"
+[ -n "$fitvol" ] && [ -c "/dev/$fitvol" ] || die "cannot locate fit volume"
+ubiupdatevol "/dev/$fitvol" "$image" || die "FIT volume write failed"
+readback="$(head -c "$sz" "/dev/$fitvol" | sha256sum | awk '{print $1}')"
+[ "$readback" = "$want" ] || die "FIT readback mismatch"
+ubimkvol "/dev/$ubi" -N rootfs_data -m || die "cannot create rootfs_data"
+ubinfo -a
+sync
+ubidetach -m "$target" || die "detach failed"
+snapshot > "$tmp/after-install"
+cmp -s "$tmp/before" "$tmp/after-install" || die "protected NAND changed; DO NOT BOOT"
+[ "$(hash "/dev/mtd${scratch}ro")" = "$blank" ] || die "scratch changed"
+echo "INSTALL PASS: FIT SHA256=$want; all OEM and reserved partitions unchanged."
+echo "Do not saveenv or flash BL2/FIP. Manual U-Boot boot still must be verified."
